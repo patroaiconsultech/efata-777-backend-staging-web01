@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 from urllib.parse import urlparse
@@ -43,7 +44,7 @@ def _env_float(name: str, default: float, minimum: float, maximum: float) -> flo
         value = float(raw)
     except ValueError as exc:
         raise CapabilityPolicyError(f"{name}_INVALID") from exc
-    if value < minimum or value > maximum:
+    if not math.isfinite(value) or value < minimum or value > maximum:
         raise CapabilityPolicyError(f"{name}_OUT_OF_RANGE")
     return value
 

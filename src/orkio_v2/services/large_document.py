@@ -31,6 +31,7 @@ from ..models import (
 )
 from .blob_storage import BlobStorage, BlobStorageError
 from .knowledge_repository import get_managed_document
+from .knowledge_policy import may_consume_without_document_grants, phase0_read_is_current, phase0_read_snapshot
 
 
 logger = logging.getLogger("patroai.knowledge.large_document")
@@ -553,6 +554,11 @@ def derivative_payload(derivative: KnowledgeDocumentDerivative | None) -> dict[s
     }
 
 
+def _assert_phase0_content(document: KnowledgeDocument) -> None:
+    if not may_consume_without_document_grants(document.classification):
+        raise LargeDocumentError("KNOWLEDGE_DOCUMENT_GRANTS_REQUIRED", 403)
+
+
 def process_document(
     db: Session,
     *,
@@ -560,6 +566,7 @@ def process_document(
     storage: BlobStorage,
     settings,
 ) -> KnowledgeDocumentDerivative:
+    _assert_phase0_content(document)
     derivative = ensure_pending_derivative(db, document=document)
     derivative.status = "PROCESSING"
     derivative.updated_at = utcnow()
@@ -716,6 +723,7 @@ def get_derivative(db: Session, *, knowledge_id: str) -> KnowledgeDocumentDeriva
 
 
 def structure_payload(db: Session, *, document: KnowledgeDocument) -> dict[str, object]:
+    _assert_phase0_content(document)
     derivative = get_derivative(db, knowledge_id=document.id)
     sections = list(
         db.scalars(
@@ -763,6 +771,7 @@ def save_selection(
     mode: str,
     section_ids: list[str],
 ) -> KnowledgeDocumentSelection:
+    _assert_phase0_content(document)
     mode = str(mode or "").strip().upper()
     if mode not in {"MANUAL", "AUTO"}:
         raise LargeDocumentError("KNOWLEDGE_SELECTION_MODE_INVALID", 422)
@@ -855,6 +864,8 @@ def visible_document_for_navigator(
         KnowledgeStatus.draft.value,
     }:
         raise LargeDocumentError("KNOWLEDGE_NOT_FOUND", 404)
+    if not may_consume_without_document_grants(document.classification):
+        raise LargeDocumentError("KNOWLEDGE_NOT_FOUND", 404)
     if document.scope == KnowledgeScope.personal.value:
         if (
             document.tenant_id != principal.tenant_id
@@ -926,7 +937,19 @@ def canonical_context_for_document(
     query: str,
     max_chars: int,
     top_k: int,
+    purpose: str = "chat",
+    agent_id: str | None = None,
 ) -> tuple[str, int, bool] | None:
+    _assert_phase0_content(document)
+
+    snapshot = phase0_read_snapshot(document)
+
+    def revalidate() -> None:
+        if not phase0_read_is_current(db, document, tenant_id=tenant_id, user_id=user_id,
+                                      purpose=purpose, agent_id=agent_id, snapshot=snapshot):
+            raise LargeDocumentError("KNOWLEDGE_READ_AUTHORIZATION_STALE", 403)
+
+    revalidate()
     derivative = get_derivative(db, knowledge_id=document.id)
     if derivative is None or derivative.status not in {"READY", "PARTIAL"} or not derivative.storage_key:
         return None
@@ -967,11 +990,13 @@ def canonical_context_for_document(
         if range_key in seen_ranges:
             continue
         seen_ranges.add(range_key)
+        revalidate()
         raw = storage.read_range(
             derivative.storage_key,
             chunk.byte_start,
             chunk.byte_end,
         )
+        revalidate()
         if hashlib.sha256(raw).hexdigest() != chunk.text_sha256:
             raise LargeDocumentError("KNOWLEDGE_CANONICAL_CHUNK_SHA256_MISMATCH", 409)
         text = raw.decode("utf-8", errors="replace").strip()
@@ -986,4 +1011,5 @@ def canonical_context_for_document(
         truncated = True
     if not pieces:
         return None
+    revalidate()
     return "\n\n".join(pieces), provided, truncated

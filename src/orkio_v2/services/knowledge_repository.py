@@ -24,6 +24,7 @@ from .knowledge_policy import (
     assert_can_publish,
     assert_can_revoke,
     assert_can_supersede,
+    assert_phase0_content_allowed,
     assert_document_visible_for_management,
     assert_list_allowed,
     assert_upload_allowed,
@@ -716,6 +717,8 @@ def supersede_document_from_file(
         db, document_id=document_id, principal=principal
     )
     assert_can_supersede(current_document, principal)
+    assert_phase0_content_allowed(current_document.classification)
+    assert_phase0_content_allowed(classification if classification is not None else current_document.classification)
     if current_document.status != KnowledgeStatus.active.value:
         raise KnowledgeRepositoryError("KNOWLEDGE_SUPERSEDE_REQUIRES_ACTIVE")
     purposes = normalize_purposes(
@@ -818,6 +821,8 @@ def supersede_document(
         db, document_id=document_id, principal=principal, for_update=True
     )
     assert_can_supersede(old, principal)
+    assert_phase0_content_allowed(old.classification)
+    assert_phase0_content_allowed(classification if classification is not None else old.classification)
     tenant_id = old.tenant_id
     digest = digest or hashlib.sha256(data).hexdigest()
     version = int(old.version) + 1

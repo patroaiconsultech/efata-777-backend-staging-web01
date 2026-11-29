@@ -13,6 +13,7 @@ from .blob_storage import BlobStorageError, build_blob_storage
 from .builtin_agent_knowledge import builtin_founder_knowledge_message
 from .document_context import DocumentContextError, extract_document_blob
 from .knowledge_repository import audit_knowledge_used
+from .knowledge_policy import PHASE0_CONTENT_CLASSIFICATIONS, may_consume_without_document_grants, phase0_read_is_current, phase0_read_snapshot
 from .large_document import LargeDocumentError, canonical_context_for_document
 
 
@@ -87,6 +88,7 @@ def _candidate_documents(
             select(KnowledgeDocument)
             .where(
                 KnowledgeDocument.status == KnowledgeStatus.active.value,
+                KnowledgeDocument.classification.in_(PHASE0_CONTENT_CLASSIFICATIONS),
                 or_(*filters),
             )
             .order_by(
@@ -157,10 +159,17 @@ def build_knowledge_context(
             tenant_id=tenant_id,
             user_id=user_id,
         )
-        if _active_now(document, now) and _purpose_allowed(document, purpose)
+        if may_consume_without_document_grants(document.classification)
+        and _active_now(document, now) and _purpose_allowed(document, purpose)
     ]
     if not candidates:
         return None
+
+    snapshots = {document.id: phase0_read_snapshot(document) for document in candidates}
+
+    def current(document: KnowledgeDocument) -> bool:
+        return phase0_read_is_current(db, document, tenant_id=tenant_id, user_id=user_id,
+                                      purpose=purpose, agent_id=agent_id, snapshot=snapshots[document.id])
 
     storage = build_blob_storage(settings)
     max_files = max(0, int(getattr(settings, "knowledge_context_max_files", 8)))
@@ -178,6 +187,8 @@ def build_knowledge_context(
     for layer_name, layer_docs in _ordered_layers(candidates, agent_id=agent_id):
         blocks: list[str] = []
         for document in layer_docs:
+            if not current(document):
+                continue
             if len(used) >= max_files or remaining <= 0:
                 truncated = True
                 break
@@ -194,6 +205,8 @@ def build_knowledge_context(
                         query=query_text,
                         max_chars=min(per_file, remaining),
                         top_k=int(getattr(settings, "knowledge_retrieval_top_k", 12)),
+                        purpose=purpose,
+                        agent_id=agent_id,
                     )
                     if selected is not None:
                         full_text, canonical_chars, canonical_truncated = selected
@@ -201,7 +214,11 @@ def build_knowledge_context(
                         if canonical_truncated:
                             truncated = True
                 if full_text is None:
+                    if not current(document):
+                        continue
                     raw = storage.get(document.storage_key)
+                    if not current(document):
+                        continue
                     if hashlib.sha256(raw).hexdigest() != document.sha256:
                         raise KnowledgeRetrievalError("KNOWLEDGE_SHA256_MISMATCH")
                     full_text = extract_document_blob(
@@ -235,6 +252,8 @@ def build_knowledge_context(
                 )
                 continue
 
+            if not current(document):
+                continue
             visible = full_text[:per_file]
             if len(visible) < len(full_text):
                 truncated = True
@@ -288,7 +307,7 @@ def build_knowledge_context(
         if len(used) >= max_files or remaining <= 0:
             break
 
-    if not used:
+    if not used or not all(current(document) for document in used):
         return None
 
     if not user_id:
@@ -313,6 +332,9 @@ def build_knowledge_context(
     except Exception as exc:
         db.rollback()
         raise KnowledgeRetrievalError("KNOWLEDGE_USAGE_AUDIT_FAILED") from exc
+
+    if not all(current(document) for document in used):
+        return None
 
     return KnowledgeContextBundle(
         messages=tuple(messages),
